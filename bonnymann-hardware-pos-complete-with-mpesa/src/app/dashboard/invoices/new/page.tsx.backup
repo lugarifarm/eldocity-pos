@@ -1,0 +1,795 @@
+// FILE: src/app/dashboard/invoices/new/page.tsx
+// COMPLETE INVOICE CREATION PAGE FOR BONNYMANN
+
+'use client'
+
+import { useState, useEffect } from 'react'
+import { useRouter } from 'next/navigation'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { 
+  Plus, 
+  Minus, 
+  Trash2, 
+  FileText, 
+  Save, 
+  Send,
+  Calculator,
+  User,
+  Package,
+  Calendar,
+  Eye,
+  Printer,
+  Download,
+  X
+} from 'lucide-react'
+import { formatCurrency } from '@/lib/utils'
+import { createClient } from '@/lib/supabase/client'
+import { toast } from 'react-hot-toast'
+import { InvoiceTemplate } from '@/components/invoices/invoice-template'
+
+interface InvoiceItem {
+  id: string
+  product_id?: string
+  product_name: string
+  product_sku?: string
+  description?: string
+  quantity: number
+  unit_price: number
+  line_total: number
+}
+
+interface Customer {
+  id: string
+  name: string
+  phone?: string | null
+  email?: string | null
+  address?: string | null
+}
+
+interface Product {
+  id: string
+  name: string
+  sku: string
+  selling_price: number
+  current_stock: number
+}
+
+export default function NewInvoicePage() {
+  const [customers, setCustomers] = useState<Customer[]>([])
+  const [products, setProducts] = useState<Product[]>([])
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [showPreview, setShowPreview] = useState(false)
+  
+  // Invoice form data
+  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null)
+  const [customerName, setCustomerName] = useState('')
+  const [customerPhone, setCustomerPhone] = useState('')
+  const [customerEmail, setCustomerEmail] = useState('')
+  const [customerAddress, setCustomerAddress] = useState('')
+  const [dueDate, setDueDate] = useState('')
+  const [notes, setNotes] = useState('')
+  const [discount, setDiscount] = useState(0)
+  
+  // Invoice items
+  const [items, setItems] = useState<InvoiceItem[]>([
+    {
+      id: '1',
+      product_name: '',
+      description: '',
+      quantity: 1,
+      unit_price: 0,
+      line_total: 0
+    }
+  ])
+
+  const router = useRouter()
+  const supabase = createClient()
+
+  useEffect(() => {
+    loadData()
+    
+    // Set default due date (30 days from now)
+    const defaultDueDate = new Date()
+    defaultDueDate.setDate(defaultDueDate.getDate() + 30)
+    setDueDate(defaultDueDate.toISOString().split('T')[0])
+  }, [])
+
+  const loadData = async () => {
+    try {
+      setLoading(true)
+      
+      // Load customers
+      const { data: customersData, error: customersError } = await supabase
+        .from('customers')
+        .select('id, name, phone, email, address')
+        .eq('is_active', true)
+        .order('name')
+
+      if (customersError) throw customersError
+
+      // Load products
+      const { data: productsData, error: productsError } = await supabase
+        .from('products')
+        .select('id, name, sku, selling_price, current_stock')
+        .eq('is_active', true)
+        .order('name')
+
+      if (productsError) throw productsError
+
+      setCustomers(customersData || [])
+      setProducts(productsData || [])
+    } catch (error) {
+      console.error('Error loading data:', error)
+      toast.error('Failed to load data')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const addItem = () => {
+    const newItem: InvoiceItem = {
+      id: Date.now().toString(),
+      product_name: '',
+      description: '',
+      quantity: 1,
+      unit_price: 0,
+      line_total: 0
+    }
+    setItems([...items, newItem])
+  }
+
+  const removeItem = (id: string) => {
+    if (items.length > 1) {
+      setItems(items.filter(item => item.id !== id))
+    }
+  }
+
+  const updateItem = (id: string, field: string, value: any) => {
+    setItems(items.map(item => {
+      if (item.id === id) {
+        const updatedItem = { ...item, [field]: value }
+        
+        // Auto-calculate line total
+        if (field === 'quantity' || field === 'unit_price') {
+          updatedItem.line_total = updatedItem.quantity * updatedItem.unit_price
+        }
+        
+        // Auto-fill product data when product is selected
+        if (field === 'product_id' && value) {
+          const product = products.find(p => p.id === value)
+          if (product) {
+            updatedItem.product_name = product.name
+            updatedItem.product_sku = product.sku
+            updatedItem.unit_price = product.selling_price
+            updatedItem.line_total = updatedItem.quantity * product.selling_price
+          }
+        }
+        
+        return updatedItem
+      }
+      return item
+    }))
+  }
+
+  const selectCustomer = (customer: Customer) => {
+    setSelectedCustomer(customer)
+    setCustomerName(customer.name)
+    setCustomerPhone(customer.phone || '')
+    setCustomerEmail(customer.email || '')
+    setCustomerAddress(customer.address || '')
+  }
+
+  // Calculate totals
+  const subtotal = items.reduce((sum, item) => sum + item.line_total, 0)
+  const discountAmount = subtotal * (discount / 100)
+  const taxAmount = (subtotal - discountAmount) * 0.16 // 16% VAT
+  const total = subtotal - discountAmount + taxAmount
+
+  const saveInvoice = async (status: 'generated' | 'sent') => {
+    if (!customerName.trim()) {
+      toast.error('Customer name is required')
+      return
+    }
+
+    if (items.every(item => !item.product_name.trim())) {
+      toast.error('At least one item is required')
+      return
+    }
+
+    setSaving(true)
+
+    try {
+      const { data: { user } } = await supabase.auth.getUser()
+      if (!user) throw new Error('Not authenticated')
+
+      // Generate invoice number
+      const { data: lastInvoice } = await supabase
+        .from('invoices')
+        .select('invoice_number')
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .single()
+
+      let nextNumber = 1
+      if (lastInvoice?.invoice_number) {
+        const match = lastInvoice.invoice_number.match(/ELD-(\d+)/)
+        if (match) {
+          nextNumber = parseInt(match[1]) + 1
+        }
+      }
+
+      const invoiceNumber = `ELD-${nextNumber.toString().padStart(3, '0')}`
+
+      // Create invoice
+      const invoiceData = {
+        invoice_number: invoiceNumber,
+        customer_id: selectedCustomer?.id || null,
+        customer_name: customerName,
+        customer_phone: customerPhone || null,
+        customer_email: customerEmail || null,
+        customer_address: customerAddress || null,
+        subtotal,
+        tax_amount: taxAmount,
+        discount_amount: discountAmount,
+        total_amount: total,
+        status,
+        issued_date: new Date().toISOString().split('T')[0],
+        due_date: dueDate || null,
+        notes: notes || null,
+        terms_conditions: 'Payment is due within 30 days of invoice date. Late payments may incur additional charges.',
+        created_by: user.id
+      }
+
+      const { data: invoice, error: invoiceError } = await supabase
+        .from('invoices')
+        .insert(invoiceData)
+        .select()
+        .single()
+
+      if (invoiceError) throw invoiceError
+
+      // Create invoice items
+      const validItems = items.filter(item => item.product_name.trim())
+      const invoiceItems = validItems.map(item => ({
+        invoice_id: invoice.id,
+        product_id: item.product_id || null,
+        product_name: item.product_name,
+        product_sku: item.product_sku || null,
+        description: item.description || null,
+        quantity: item.quantity,
+        unit_price: item.unit_price,
+        line_total: item.line_total
+      }))
+
+      const { error: itemsError } = await supabase
+        .from('invoice_items')
+        .insert(invoiceItems)
+
+      if (itemsError) throw itemsError
+
+      toast.success(`Invoice ${invoiceNumber} ${status === 'sent' ? 'created and sent' : 'saved'} successfully!`)
+      router.push(`/dashboard/invoices/${invoice.id}`)
+
+    } catch (error) {
+      console.error('Error saving invoice:', error)
+      toast.error('Failed to save invoice')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex items-center justify-center">
+        <div className="text-center">
+          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-green-600 mx-auto mb-4"></div>
+          <p>Loading invoice form...</p>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="min-h-screen bg-gray-50">
+      {/* Header */}
+      <div className="bg-white border-b px-6 py-4">
+        <h1 className="text-2xl font-bold text-gray-900">Create New Invoice</h1>
+        <p className="text-gray-600">Generate a professional invoice for your customer</p>
+      </div>
+
+      <div className="max-w-6xl mx-auto p-6 space-y-6">
+        {/* Customer Information */}
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center">
+              <User className="h-5 w-5 mr-2" />
+              Customer Information
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              {/* Customer Selection */}
+              <div>
+                <Label htmlFor="customer-select">Select Existing Customer</Label>
+                <select
+                  id="customer-select"
+                  className="w-full mt-1 p-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500"
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      const customer = customers.find(c => c.id === e.target.value)
+                      if (customer) selectCustomer(customer)
+                    }
+                  }}
+                  value={selectedCustomer?.id || ''}
+                >
+                  <option value="">Choose a customer...</option>
+                  {customers.map(customer => (
+                    <option key={customer.id} value={customer.id}>
+                      {customer.name} - {customer.phone}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <Label htmlFor="due-date">Due Date</Label>
+                <Input
+                  id="due-date"
+                  type="date"
+                  value={dueDate}
+                  onChange={(e) => setDueDate(e.target.value)}
+                  className="mt-1"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+              <div>
+                <Label htmlFor="customer-name">Customer Name *</Label>
+                <Input
+                  id="customer-name"
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  placeholder="Enter customer name"
+                  className="mt-1"
+                  required
+                />
+              </div>
+
+              <div>
+                <Label htmlFor="customer-phone">Phone Number</Label>
+                <Input
+                  id="customer-phone"
+                  value={customerPhone}
+                  onChange={(e) => setCustomerPhone(e.target.value)}
+                  placeholder="e.g. +254 700 123 456"
+                  className="mt-1"
+                />
+              </div>
+
+              <div>
+                <Label htmlFor="customer-email">Email Address</Label>
+                <Input
+                  id="customer-email"
+                  type="email"
+                  value={customerEmail}
+                  onChange={(e) => setCustomerEmail(e.target.value)}
+                  placeholder="customer@example.com"
+                  className="mt-1"
+                />
+              </div>
+
+              <div>
+                <Label htmlFor="customer-address">Address</Label>
+                <Input
+                  id="customer-address"
+                  value={customerAddress}
+                  onChange={(e) => setCustomerAddress(e.target.value)}
+                  placeholder="Customer address"
+                  className="mt-1"
+                />
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Invoice Items */}
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center justify-between">
+              <div className="flex items-center">
+                <Package className="h-5 w-5 mr-2" />
+                Invoice Items
+              </div>
+              <Button onClick={addItem} size="sm" className="bg-green-600 hover:bg-green-700">
+                <Plus className="h-4 w-4 mr-1" />
+                Add Item
+              </Button>
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="space-y-4">
+              {items.map((item, index) => (
+                <div key={item.id} className="border border-gray-200 rounded-lg p-4">
+                  <div className="grid grid-cols-1 md:grid-cols-6 gap-4">
+                    {/* Product Selection */}
+                    <div className="md:col-span-2">
+                      <Label>Product</Label>
+                      <select
+                        className="w-full mt-1 p-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-green-500"
+                        value={item.product_id || ''}
+                        onChange={(e) => updateItem(item.id, 'product_id', e.target.value)}
+                      >
+                        <option value="">Select product...</option>
+                        {products.map(product => (
+                          <option key={product.id} value={product.id}>
+                            {product.name} - {formatCurrency(product.selling_price)}
+                          </option>
+                        ))}
+                      </select>
+                      
+                      {/* Manual product name if no product selected */}
+                      <Input
+                        placeholder="Or enter product name manually"
+                        value={item.product_name}
+                        onChange={(e) => updateItem(item.id, 'product_name', e.target.value)}
+                        className="mt-2"
+                      />
+                    </div>
+
+                    {/* Description */}
+                    <div>
+                      <Label>Description</Label>
+                      <Input
+                        placeholder="Item description"
+                        value={item.description || ''}
+                        onChange={(e) => updateItem(item.id, 'description', e.target.value)}
+                        className="mt-1"
+                      />
+                    </div>
+
+                    {/* Quantity */}
+                    <div>
+                      <Label>Qty</Label>
+                      <Input
+                        type="number"
+                        min="1"
+                        value={item.quantity}
+                        onChange={(e) => updateItem(item.id, 'quantity', Number(e.target.value))}
+                        className="mt-1"
+                      />
+                    </div>
+
+                    {/* Unit Price */}
+                    <div>
+                      <Label>Unit Price</Label>
+                      <Input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={item.unit_price}
+                        onChange={(e) => updateItem(item.id, 'unit_price', Number(e.target.value))}
+                        className="mt-1"
+                      />
+                    </div>
+
+                    {/* Line Total */}
+                    <div className="flex items-end">
+                      <div className="w-full">
+                        <Label>Total</Label>
+                        <div className="mt-1 p-2 bg-gray-50 border border-gray-300 rounded-md">
+                          {formatCurrency(item.line_total)}
+                        </div>
+                      </div>
+                      {items.length > 1 && (
+                        <Button
+                          onClick={() => removeItem(item.id)}
+                          variant="outline"
+                          size="sm"
+                          className="ml-2 text-red-600 hover:text-red-700"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Invoice Summary */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {/* Notes */}
+          <Card>
+            <CardHeader>
+              <CardTitle>Additional Information</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <div>
+                <Label htmlFor="notes">Notes</Label>
+                <Textarea
+                  id="notes"
+                  placeholder="Additional notes for the customer..."
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  className="mt-1"
+                  rows={4}
+                />
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Totals */}
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center">
+                <Calculator className="h-5 w-5 mr-2" />
+                Invoice Summary
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <div className="space-y-3">
+                <div className="flex justify-between">
+                  <span>Subtotal:</span>
+                  <span>{formatCurrency(subtotal)}</span>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <Label htmlFor="discount">Discount (%):</Label>
+                  <div className="flex items-center space-x-2">
+                    <Input
+                      id="discount"
+                      type="number"
+                      min="0"
+                      max="100"
+                      value={discount}
+                      onChange={(e) => setDiscount(Number(e.target.value))}
+                      className="w-20"
+                    />
+                    <span>%</span>
+                  </div>
+                </div>
+
+                {discount > 0 && (
+                  <div className="flex justify-between text-green-600">
+                    <span>Discount ({discount}%):</span>
+                    <span>-{formatCurrency(discountAmount)}</span>
+                  </div>
+                )}
+
+                <div className="flex justify-between">
+                  <span>VAT (16%):</span>
+                  <span>{formatCurrency(taxAmount)}</span>
+                </div>
+
+                <div className="border-t pt-3">
+                  <div className="flex justify-between font-bold text-lg">
+                    <span>Total:</span>
+                    <span className="text-green-600">{formatCurrency(total)}</span>
+                  </div>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+
+        {/* Action Buttons */}
+        <div className="flex justify-end space-x-4">
+          <Button
+            variant="outline"
+            onClick={() => router.push('/dashboard/invoices')}
+          >
+            Cancel
+          </Button>
+
+          <Button
+            onClick={() => setShowPreview(true)}
+            variant="outline"
+            className="border-green-600 text-green-600 hover:bg-green-50"
+          >
+            <Eye className="h-4 w-4 mr-2" />
+            Preview
+          </Button>
+          
+          <Button
+            onClick={() => saveInvoice('generated')}
+            disabled={saving}
+            className="bg-blue-600 hover:bg-blue-700"
+          >
+            {saving ? (
+              <>
+                <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-white mr-2"></div>
+                Saving...
+              </>
+            ) : (
+              <>
+                <Save className="h-4 w-4 mr-2" />
+                Save Draft
+              </>
+            )}
+          </Button>
+
+          <Button
+            onClick={() => saveInvoice('sent')}
+            disabled={saving}
+            className="bg-green-600 hover:bg-green-700"
+          >
+            {saving ? (
+              <>
+                <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-white mr-2"></div>
+                Creating...
+              </>
+            ) : (
+              <>
+                <Send className="h-4 w-4 mr-2" />
+                Create & Send
+              </>
+            )}
+          </Button>
+        </div>
+      </div>
+
+      {/* Preview Modal */}
+      <Dialog open={showPreview} onOpenChange={setShowPreview}>
+        <DialogContent className="max-w-6xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="flex items-center justify-between">
+              <span>Invoice Preview</span>
+              <div className="flex space-x-2">
+                <Button
+                  onClick={() => window.print()}
+                  size="sm"
+                  className="bg-blue-600 hover:bg-blue-700"
+                >
+                  <Printer className="h-4 w-4 mr-2" />
+                  Print
+                </Button>
+                <Button
+                  onClick={() => {
+                    // Generate and download PDF
+                    const printWindow = window.open('', '_blank')
+                    if (printWindow) {
+                      printWindow.document.write(`
+                        <html>
+                          <head>
+                            <title>Invoice ${generatePreviewInvoiceNumber()}</title>
+                            <style>
+                              body { font-family: Arial, sans-serif; margin: 0; padding: 20px; }
+                              .invoice-container { max-width: 800px; margin: 0 auto; }
+                              @media print { body { margin: 0; padding: 0; } }
+                            </style>
+                          </head>
+                          <body>
+                            <div class="invoice-container">
+                              ${document.querySelector('.invoice-preview')?.innerHTML || ''}
+                            </div>
+                          </body>
+                        </html>
+                      `)
+                      printWindow.document.close()
+                      printWindow.print()
+                    }
+                  }}
+                  size="sm"
+                  variant="outline"
+                >
+                  <Download className="h-4 w-4 mr-2" />
+                  PDF
+                </Button>
+                <Button
+                  onClick={() => setShowPreview(false)}
+                  size="sm"
+                  variant="outline"
+                >
+                  <X className="h-4 w-4" />
+                </Button>
+              </div>
+            </DialogTitle>
+          </DialogHeader>
+          
+          {/* Invoice Preview Content */}
+          <div className="invoice-preview">
+            <InvoiceTemplate 
+              invoice={createPreviewInvoice()}
+              businessSettings={getDefaultBusinessSettings()}
+            />
+          </div>
+          
+          {/* Preview Actions */}
+          <div className="flex justify-end space-x-3 pt-4 border-t">
+            <Button
+              onClick={() => {
+                setShowPreview(false)
+                saveInvoice('generated')
+              }}
+              disabled={saving}
+              className="bg-blue-600 hover:bg-blue-700"
+            >
+              <Save className="h-4 w-4 mr-2" />
+              Save as Draft
+            </Button>
+            <Button
+              onClick={() => {
+                setShowPreview(false)
+                saveInvoice('sent')
+              }}
+              disabled={saving}
+              className="bg-green-600 hover:bg-green-700"
+            >
+              <Send className="h-4 w-4 mr-2" />
+              Save & Send
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </div>
+  )
+
+  // Helper function to generate preview invoice number
+  function generatePreviewInvoiceNumber(): string {
+    return `ELD-${String(Math.floor(Math.random() * 1000) + 1).padStart(3, '0')}`
+  }
+
+  // Helper function to create preview invoice data
+  function createPreviewInvoice(): any {
+    const previewInvoiceNumber = generatePreviewInvoiceNumber()
+    
+    return {
+      id: 'preview',
+      invoice_number: previewInvoiceNumber,
+      customer_name: customerName || 'Sample Customer',
+      customer_phone: customerPhone || null,
+      customer_email: customerEmail || null,
+      customer_address: customerAddress || null,
+      subtotal,
+      tax_amount: taxAmount,
+      discount_amount: discountAmount,
+      total_amount: total,
+      status: 'generated',
+      issued_date: new Date().toISOString().split('T')[0],
+      due_date: dueDate || null,
+      notes: notes || null,
+      terms_conditions: 'Payment is due within 30 days of invoice date.\nLate payments may incur additional charges.\nThank you for choosing Eldocity Limited for your hardware needs.',
+      invoice_items: items.filter(item => item.product_name.trim()).map(item => ({
+        id: item.id,
+        product_name: item.product_name,
+        product_sku: item.product_sku || null,
+        description: item.description || null,
+        quantity: item.quantity,
+        unit_price: item.unit_price,
+        line_total: item.line_total
+      }))
+    }
+  }
+
+  // Helper function to get default business settings
+  function getDefaultBusinessSettings(): any {
+    return {
+      id: 'default',
+      business_name: 'Eldocity Limited',
+      business_address: 'Eldocity Hardware Store\nIndustrial Area, Nairobi\nKenya',
+      business_phone: '+254 700 123 456',
+      business_email: 'info@eldocity.shop',
+      business_website: 'www.eldocity.shop',
+      logo_url: null,
+      primary_color: '#059669',
+      secondary_color: '#047857',
+      invoice_prefix: 'ELD',
+      invoice_terms: 'Payment is due within 30 days of invoice date.\nLate payments may incur additional charges.\nThank you for choosing Eldocity Limited for your hardware needs.',
+      tax_rate: 16,
+      default_due_days: 30,
+      currency: 'KES',
+      date_format: 'DD/MM/YYYY',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    }
+  }
+}

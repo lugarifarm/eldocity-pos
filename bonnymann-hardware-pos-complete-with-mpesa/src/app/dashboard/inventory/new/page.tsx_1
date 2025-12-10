@@ -1,0 +1,738 @@
+'use client'
+
+import { useState, useEffect } from 'react'
+import { useRouter } from 'next/navigation'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { 
+  Package, 
+  ArrowLeft, 
+  Save, 
+  Loader2,
+  Plus,
+  DollarSign,
+  Hash,
+  BarChart3,
+  Tag,
+  Building
+} from 'lucide-react'
+import { formatCurrency, generateSKU } from '@/lib/utils'
+import { createClient } from '@/lib/supabase/client'
+import { toast } from 'react-hot-toast'
+
+interface ProductFormData {
+  name: string
+  description: string
+  sku: string
+  barcode: string
+  cost_price: number
+  selling_price: number
+  current_stock: number
+  minimum_stock: number
+  maximum_stock: number
+  unit: string
+  category_id: string
+  supplier_id: string
+}
+
+interface Category {
+  id: string
+  name: string
+}
+
+interface Supplier {
+  id: string
+  name: string
+}
+
+export default function NewProductPage() {
+  const [formData, setFormData] = useState<ProductFormData>({
+    name: '',
+    description: '',
+    sku: '',
+    barcode: '',
+    cost_price: 0,
+    selling_price: 0,
+    current_stock: 0,
+    minimum_stock: 5,
+    maximum_stock: 1000,
+    unit: 'pieces',
+    category_id: '',
+    supplier_id: ''
+  })
+
+  const [categories, setCategories] = useState<Category[]>([])
+  const [suppliers, setSuppliers] = useState<Supplier[]>([])
+  const [isLoading, setIsLoading] = useState(false)
+  const [isLoadingData, setIsLoadingData] = useState(true)
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  
+  const router = useRouter()
+  const supabase = createClient()
+
+  // Load categories and suppliers on component mount
+  useEffect(() => {
+    loadCategoriesAndSuppliers()
+  }, [])
+
+  const loadCategoriesAndSuppliers = async () => {
+    try {
+      setIsLoadingData(true)
+      
+      // Load categories and suppliers in parallel
+      const [categoriesResult, suppliersResult] = await Promise.all([
+        supabase
+          .from('categories')
+          .select('id, name')
+          .eq('is_active', true)
+          .order('name'),
+        supabase
+          .from('suppliers')
+          .select('id, name')
+          .eq('is_active', true)
+          .order('name')
+      ])
+
+      if (categoriesResult.error) {
+        console.error('Categories error:', categoriesResult.error)
+      } else {
+        setCategories(categoriesResult.data || [])
+      }
+
+      if (suppliersResult.error) {
+        console.error('Suppliers error:', suppliersResult.error)
+      } else {
+        setSuppliers(suppliersResult.data || [])
+      }
+
+    } catch (error) {
+      console.error('Error loading categories and suppliers:', error)
+      toast.error('Failed to load categories and suppliers')
+    } finally {
+      setIsLoadingData(false)
+    }
+  }
+
+  // Auto-generate SKU when product name changes
+  const handleNameChange = (name: string) => {
+    setFormData(prev => ({
+      ...prev,
+      name,
+      sku: prev.sku || generateSKU(name)
+    }))
+  }
+
+  const handleInputChange = (field: keyof ProductFormData, value: string | number) => {
+    setFormData(prev => ({ ...prev, [field]: value }))
+    
+    // Clear error for this field
+    if (errors[field]) {
+      setErrors(prev => ({ ...prev, [field]: '' }))
+    }
+  }
+
+  const validateForm = (): boolean => {
+    const newErrors: Record<string, string> = {}
+
+    if (!formData.name.trim()) {
+      newErrors.name = 'Product name is required'
+    }
+
+    if (!formData.sku.trim()) {
+      newErrors.sku = 'SKU is required'
+    }
+
+    if (formData.cost_price <= 0) {
+      newErrors.cost_price = 'Cost price must be greater than 0'
+    }
+
+    if (formData.selling_price <= 0) {
+      newErrors.selling_price = 'Selling price must be greater than 0'
+    }
+
+    if (formData.selling_price <= formData.cost_price) {
+      newErrors.selling_price = 'Selling price must be higher than cost price'
+    }
+
+    if (formData.current_stock < 0) {
+      newErrors.current_stock = 'Stock cannot be negative'
+    }
+
+    if (formData.minimum_stock < 0) {
+      newErrors.minimum_stock = 'Minimum stock cannot be negative'
+    }
+
+    if (formData.maximum_stock <= formData.minimum_stock) {
+      newErrors.maximum_stock = 'Maximum stock must be higher than minimum stock'
+    }
+
+    setErrors(newErrors)
+    return Object.keys(newErrors).length === 0
+  }
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    
+    if (!validateForm()) {
+      toast.error('Please fix the form errors')
+      return
+    }
+
+    setIsLoading(true)
+
+    try {
+      // Get current user
+      const { data: { session } } = await supabase.auth.getSession()
+      if (!session) {
+        toast.error('Please log in to continue')
+        return
+      }
+
+      // Check if SKU already exists
+      const { data: existingProduct } = await supabase
+        .from('products')
+        .select('id')
+        .eq('sku', formData.sku)
+        .single()
+
+      if (existingProduct) {
+        setErrors({ sku: 'SKU already exists. Please use a different SKU.' })
+        toast.error('SKU already exists')
+        return
+      }
+
+      // Prepare product data
+      const productData = {
+        name: formData.name.trim(),
+        description: formData.description.trim() || null,
+        sku: formData.sku.trim().toUpperCase(),
+        barcode: formData.barcode.trim() || null,
+        cost_price: formData.cost_price,
+        selling_price: formData.selling_price,
+        current_stock: formData.current_stock,
+        minimum_stock: formData.minimum_stock,
+        maximum_stock: formData.maximum_stock,
+        unit: formData.unit,
+        category_id: formData.category_id || null,
+        supplier_id: formData.supplier_id || null,
+        status: formData.current_stock <= 0 
+          ? 'out_of_stock' as const
+          : formData.current_stock <= formData.minimum_stock 
+          ? 'low_stock' as const 
+          : 'in_stock' as const,
+        is_active: true
+      }
+
+      // Insert product
+      const { data: product, error } = await supabase
+        .from('products')
+        .insert(productData)
+        .select()
+        .single()
+
+      if (error) {
+        console.error('Product creation error:', error)
+        toast.error('Failed to create product: ' + error.message)
+        return
+      }
+
+      // Create initial stock movement record
+      if (formData.current_stock > 0) {
+        const { error: stockError } = await supabase
+          .from('stock_movements')
+          .insert({
+            product_id: product.id,
+            movement_type: 'initial_stock',
+            quantity_change: formData.current_stock,
+            notes: 'Initial stock entry',
+            created_by: session.user.id
+          })
+
+        if (stockError) {
+          console.error('Stock movement error:', stockError)
+        }
+      }
+
+      toast.success(`Product "${formData.name}" created successfully!`)
+      
+      // Navigate back to inventory with a refresh flag
+      router.push('/dashboard/inventory?refresh=true')
+      router.refresh() // Force page refresh
+      
+    } catch (error) {
+      console.error('Unexpected error:', error)
+      toast.error('An unexpected error occurred')
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  const createNewCategory = async () => {
+    const categoryName = prompt('Enter new category name:')
+    if (!categoryName) return
+
+    try {
+      const { data, error } = await supabase
+        .from('categories')
+        .insert({ name: categoryName.trim(), is_active: true })
+        .select()
+        .single()
+
+      if (error) throw error
+
+      setCategories(prev => [...prev, data])
+      setFormData(prev => ({ ...prev, category_id: data.id }))
+      toast.success('Category created successfully!')
+    } catch (error) {
+      console.error('Error creating category:', error)
+      toast.error('Failed to create category')
+    }
+  }
+
+  const createNewSupplier = async () => {
+    const supplierName = prompt('Enter new supplier name:')
+    if (!supplierName) return
+
+    try {
+      const { data, error } = await supabase
+        .from('suppliers')
+        .insert({ name: supplierName.trim(), is_active: true })
+        .select()
+        .single()
+
+      if (error) throw error
+
+      setSuppliers(prev => [...prev, data])
+      setFormData(prev => ({ ...prev, supplier_id: data.id }))
+      toast.success('Supplier created successfully!')
+    } catch (error) {
+      console.error('Error creating supplier:', error)
+      toast.error('Failed to create supplier')
+    }
+  }
+
+  const profit = formData.selling_price - formData.cost_price
+  const profitMargin = formData.cost_price > 0 ? (profit / formData.cost_price) * 100 : 0
+
+  if (isLoadingData) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex items-center justify-center">
+        <div className="text-center">
+          <Loader2 className="h-8 w-8 animate-spin mx-auto mb-4" />
+          <p>Loading form data...</p>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="min-h-screen bg-gray-50">
+      {/* Header */}
+      <div className="bg-white border-b px-6 py-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center space-x-4">
+            <Button
+              variant="outline"
+              onClick={() => router.back()}
+              disabled={isLoading}
+            >
+              <ArrowLeft className="h-4 w-4 mr-2" />
+              Back
+            </Button>
+            <div>
+              <h1 className="text-2xl font-bold text-gray-900">Add New Product</h1>
+              <p className="text-gray-600">Create a new product in your inventory</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="p-6">
+        <div className="max-w-6xl mx-auto">
+          <form onSubmit={handleSubmit} className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {/* Main Form - Left Side */}
+            <div className="lg:col-span-2 space-y-6">
+              {/* Basic Information */}
+              <Card>
+                <CardHeader>
+                  <CardTitle className="flex items-center">
+                    <Package className="h-5 w-5 mr-2" />
+                    Basic Information
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                      <Label htmlFor="name">Product Name *</Label>
+                      <Input
+                        id="name"
+                        value={formData.name}
+                        onChange={(e) => handleNameChange(e.target.value)}
+                        placeholder="Enter product name"
+                        disabled={isLoading}
+                        className={errors.name ? 'border-red-500' : ''}
+                      />
+                      {errors.name && (
+                        <p className="text-sm text-red-600 mt-1">{errors.name}</p>
+                      )}
+                    </div>
+
+                    <div>
+                      <Label htmlFor="unit">Unit</Label>
+                      <select
+                        id="unit"
+                        value={formData.unit}
+                        onChange={(e) => handleInputChange('unit', e.target.value)}
+                        disabled={isLoading}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-brand-500"
+                      >
+                        <option value="pieces">Pieces</option>
+                        <option value="kg">Kilograms</option>
+                        <option value="liters">Liters</option>
+                        <option value="meters">Meters</option>
+                        <option value="boxes">Boxes</option>
+                        <option value="packs">Packs</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <Label htmlFor="description">Description</Label>
+                    <textarea
+                      id="description"
+                      value={formData.description}
+                      onChange={(e) => handleInputChange('description', e.target.value)}
+                      placeholder="Enter product description (optional)"
+                      disabled={isLoading}
+                      className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-brand-500"
+                      rows={3}
+                    />
+                  </div>
+                </CardContent>
+              </Card>
+
+              {/* Product Codes */}
+              <Card>
+                <CardHeader>
+                  <CardTitle className="flex items-center">
+                    <Hash className="h-5 w-5 mr-2" />
+                    Product Codes
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                      <Label htmlFor="sku">SKU (Stock Keeping Unit) *</Label>
+                      <Input
+                        id="sku"
+                        value={formData.sku}
+                        onChange={(e) => handleInputChange('sku', e.target.value.toUpperCase())}
+                        placeholder="Auto-generated or enter custom"
+                        disabled={isLoading}
+                        className={errors.sku ? 'border-red-500' : ''}
+                      />
+                      {errors.sku && (
+                        <p className="text-sm text-red-600 mt-1">{errors.sku}</p>
+                      )}
+                    </div>
+
+                    <div>
+                      <Label htmlFor="barcode">Barcode</Label>
+                      <Input
+                        id="barcode"
+                        value={formData.barcode}
+                        onChange={(e) => handleInputChange('barcode', e.target.value)}
+                        placeholder="Enter barcode (optional)"
+                        disabled={isLoading}
+                      />
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+
+              {/* Pricing */}
+              <Card>
+                <CardHeader>
+                  <CardTitle className="flex items-center">
+                    <DollarSign className="h-5 w-5 mr-2" />
+                    Pricing
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                      <Label htmlFor="cost_price">Cost Price *</Label>
+                      <Input
+                        id="cost_price"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={formData.cost_price || ''}
+                        onChange={(e) => handleInputChange('cost_price', parseFloat(e.target.value) || 0)}
+                        placeholder="0.00"
+                        disabled={isLoading}
+                        className={errors.cost_price ? 'border-red-500' : ''}
+                      />
+                      {errors.cost_price && (
+                        <p className="text-sm text-red-600 mt-1">{errors.cost_price}</p>
+                      )}
+                    </div>
+
+                    <div>
+                      <Label htmlFor="selling_price">Selling Price *</Label>
+                      <Input
+                        id="selling_price"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={formData.selling_price || ''}
+                        onChange={(e) => handleInputChange('selling_price', parseFloat(e.target.value) || 0)}
+                        placeholder="0.00"
+                        disabled={isLoading}
+                        className={errors.selling_price ? 'border-red-500' : ''}
+                      />
+                      {errors.selling_price && (
+                        <p className="text-sm text-red-600 mt-1">{errors.selling_price}</p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Profit Analysis */}
+                  {formData.cost_price > 0 && formData.selling_price > 0 && (
+                    <div className="p-4 bg-blue-50 rounded-lg">
+                      <h4 className="font-medium text-blue-900 mb-2">Profit Analysis</h4>
+                      <div className="grid grid-cols-3 gap-4 text-sm">
+                        <div>
+                          <span className="text-blue-600">Profit per unit:</span>
+                          <div className="font-medium">{formatCurrency(profit)}</div>
+                        </div>
+                        <div>
+                          <span className="text-blue-600">Profit margin:</span>
+                          <div className="font-medium">{profitMargin.toFixed(1)}%</div>
+                        </div>
+                        <div>
+                          <span className="text-blue-600">Markup:</span>
+                          <div className="font-medium">
+                            {formData.cost_price > 0 ? ((formData.selling_price / formData.cost_price - 1) * 100).toFixed(1) : 0}%
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+
+              {/* Stock Management */}
+              <Card>
+                <CardHeader>
+                  <CardTitle className="flex items-center">
+                    <BarChart3 className="h-5 w-5 mr-2" />
+                    Stock Management
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div>
+                      <Label htmlFor="current_stock">Initial Stock</Label>
+                      <Input
+                        id="current_stock"
+                        type="number"
+                        min="0"
+                        value={formData.current_stock || ''}
+                        onChange={(e) => handleInputChange('current_stock', parseInt(e.target.value) || 0)}
+                        placeholder="0"
+                        disabled={isLoading}
+                        className={errors.current_stock ? 'border-red-500' : ''}
+                      />
+                      {errors.current_stock && (
+                        <p className="text-sm text-red-600 mt-1">{errors.current_stock}</p>
+                      )}
+                    </div>
+
+                    <div>
+                      <Label htmlFor="minimum_stock">Minimum Stock *</Label>
+                      <Input
+                        id="minimum_stock"
+                        type="number"
+                        min="0"
+                        value={formData.minimum_stock || ''}
+                        onChange={(e) => handleInputChange('minimum_stock', parseInt(e.target.value) || 0)}
+                        placeholder="5"
+                        disabled={isLoading}
+                        className={errors.minimum_stock ? 'border-red-500' : ''}
+                      />
+                      {errors.minimum_stock && (
+                        <p className="text-sm text-red-600 mt-1">{errors.minimum_stock}</p>
+                      )}
+                    </div>
+
+                    <div>
+                      <Label htmlFor="maximum_stock">Maximum Stock</Label>
+                      <Input
+                        id="maximum_stock"
+                        type="number"
+                        min="0"
+                        value={formData.maximum_stock || ''}
+                        onChange={(e) => handleInputChange('maximum_stock', parseInt(e.target.value) || 0)}
+                        placeholder="1000"
+                        disabled={isLoading}
+                        className={errors.maximum_stock ? 'border-red-500' : ''}
+                      />
+                      {errors.maximum_stock && (
+                        <p className="text-sm text-red-600 mt-1">{errors.maximum_stock}</p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Stock Alerts */}
+                  {formData.current_stock <= formData.minimum_stock && formData.minimum_stock > 0 && (
+                    <Alert>
+                      <AlertDescription>
+                        Stock level is at or below minimum threshold. Consider ordering more inventory.
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                </CardContent>
+              </Card>
+            </div>
+
+            {/* Sidebar - Right Side */}
+            <div className="space-y-6">
+              {/* Organization */}
+              <Card>
+                <CardHeader>
+                  <CardTitle className="flex items-center">
+                    <Tag className="h-5 w-5 mr-2" />
+                    Organization
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  {/* Category */}
+                  <div>
+                    <Label htmlFor="category_id">Category</Label>
+                    <div className="flex space-x-2">
+                      <select
+                        id="category_id"
+                        value={formData.category_id}
+                        onChange={(e) => handleInputChange('category_id', e.target.value)}
+                        disabled={isLoading}
+                        className="flex-1 px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-brand-500"
+                      >
+                        <option value="">Select category</option>
+                        {categories.map((category) => (
+                          <option key={category.id} value={category.id}>
+                            {category.name}
+                          </option>
+                        ))}
+                      </select>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={createNewCategory}
+                        disabled={isLoading}
+                      >
+                        <Plus className="h-4 w-4" />
+                      </Button>
+                    </div>
+                    <p className="text-xs text-gray-500 mt-1">
+                      {categories.length === 0 
+                        ? 'No categories found. Create your first category.' 
+                        : `${categories.length} categories available`
+                      }
+                    </p>
+                  </div>
+
+                  {/* Supplier */}
+                  <div>
+                    <Label htmlFor="supplier_id">Supplier</Label>
+                    <div className="flex space-x-2">
+                      <select
+                        id="supplier_id"
+                        value={formData.supplier_id}
+                        onChange={(e) => handleInputChange('supplier_id', e.target.value)}
+                        disabled={isLoading}
+                        className="flex-1 px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-brand-500"
+                      >
+                        <option value="">Select supplier</option>
+                        {suppliers.map((supplier) => (
+                          <option key={supplier.id} value={supplier.id}>
+                            {supplier.name}
+                          </option>
+                        ))}
+                      </select>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={createNewSupplier}
+                        disabled={isLoading}
+                      >
+                        <Plus className="h-4 w-4" />
+                      </Button>
+                    </div>
+                    <p className="text-xs text-gray-500 mt-1">
+                      {suppliers.length === 0 
+                        ? 'No suppliers found. Create your first supplier.' 
+                        : `${suppliers.length} suppliers available`
+                      }
+                    </p>
+                  </div>
+                </CardContent>
+              </Card>
+
+              {/* Action Buttons */}
+              <Card>
+                <CardContent className="pt-6 space-y-4">
+                  <Button
+                    type="submit"
+                    disabled={isLoading}
+                    className="w-full bg-green-600 hover:bg-green-700"
+                  >
+                    {isLoading ? (
+                      <>
+                        <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                        Creating Product...
+                      </>
+                    ) : (
+                      <>
+                        <Save className="h-4 w-4 mr-2" />
+                        Create Product
+                      </>
+                    )}
+                  </Button>
+                  
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => router.back()}
+                    disabled={isLoading}
+                    className="w-full"
+                  >
+                    Cancel
+                  </Button>
+                </CardContent>
+              </Card>
+
+              {/* Quick Tips */}
+              <Card className="bg-blue-50">
+                <CardContent className="pt-6">
+                  <h4 className="font-medium text-blue-900 mb-2">💡 Quick Tips</h4>
+                  <div className="text-sm text-blue-800 space-y-2">
+                    <p>• SKU is auto-generated from product name</p>
+                    <p>• Set minimum stock for low stock alerts</p>
+                    <p>• Categories help organize your inventory</p>
+                    <p>• Suppliers track where products come from</p>
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  )
+}

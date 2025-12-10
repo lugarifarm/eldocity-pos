@@ -1,0 +1,109 @@
+// FILE: src/lib/utils/tenant.ts
+// Tenant utility functions for multi-tenancy support
+
+import { createClient } from '@/lib/supabase/client'
+
+/**
+ * Get the current user's tenant_id (client-side)
+ * @returns tenant_id string or null if not found
+ */
+export async function getUserTenantId(): Promise<string | null> {
+  try {
+    const supabase = createClient()
+    
+    // Get current user
+    const { data: { user }, error: userError } = await supabase.auth.getUser()
+    
+    if (userError || !user) {
+      console.error('Error getting user:', userError)
+      return null
+    }
+
+    // Get user's profile with tenant_id
+    const { data: profile, error: profileError } = await supabase
+      .from('profiles')
+      .select('tenant_id')
+      .eq('id', user.id)
+      .single()
+
+    if (profileError) {
+      console.error('Error getting profile:', profileError)
+      return null
+    }
+
+    return profile?.tenant_id || null
+  } catch (error) {
+    console.error('Error in getUserTenantId:', error)
+    return null
+  }
+}
+
+/**
+ * Get the current user's tenant_id (for API routes)
+ * Uses the same client-side method since API routes can use cookies
+ * @returns tenant_id string or null if not found
+ */
+export async function getServerUserTenantId(): Promise<string | null> {
+  // For API routes, we can use the same client method
+  // as it will use cookies from the request context
+  return getUserTenantId()
+}
+
+/**
+ * Validate that a tenant_id exists and is valid
+ * @param tenantId - The tenant ID to validate
+ * @returns boolean indicating if tenant is valid
+ */
+export async function validateTenantId(tenantId: string): Promise<boolean> {
+  try {
+    const supabase = createClient()
+    
+    const { data, error } = await supabase
+      .from('tenants')
+      .select('id, is_active')
+      .eq('id', tenantId)
+      .single()
+
+    if (error || !data) {
+      console.error('Tenant not found:', error)
+      return false
+    }
+
+    return data.is_active === true
+  } catch (error) {
+    console.error('Error validating tenant:', error)
+    return false
+  }
+}
+
+/**
+ * Get user's tenant info (client-side)
+ * @returns Tenant object or null
+ */
+export async function getUserTenant() {
+  try {
+    const supabase = createClient()
+    
+    const { data: { user }, error: userError } = await supabase.auth.getUser()
+    
+    if (userError || !user) {
+      return null
+    }
+
+    // Get user's profile with tenant
+    const { data: profile, error: profileError } = await supabase
+      .from('profiles')
+      .select('tenant_id, tenants(*)')
+      .eq('id', user.id)
+      .single()
+
+    if (profileError || !profile) {
+      return null
+    }
+
+    return profile.tenants
+  } catch (error) {
+    console.error('Error getting user tenant:', error)
+    return null
+  }
+}

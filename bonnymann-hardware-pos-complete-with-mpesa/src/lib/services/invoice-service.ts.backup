@@ -1,0 +1,438 @@
+// FILE: src/lib/services/invoice-service.ts
+// COMPLETE INVOICE SERVICE - FIXED TYPE ERRORS
+
+import { createClient } from '@/lib/supabase/client'
+import { createServerSupabaseClient } from '@/lib/supabase/server'
+import { 
+  Invoice, 
+  InvoiceItem, 
+  InvoiceWithRelations,
+  CreateInvoiceData,
+  UpdateInvoiceData,
+  BusinessSettings
+} from '@/types'
+
+interface CreateInvoiceFromSaleData {
+  sale_id: string
+  customer_id?: string
+  customer_name: string
+  customer_email?: string
+  customer_phone?: string
+  customer_address?: string
+  discount_amount?: number
+  notes?: string
+  terms_conditions?: string
+  due_date?: string
+  items: {
+    product_id?: string
+    product_name: string
+    product_sku?: string
+    description?: string
+    quantity: number
+    unit_price: number
+  }[]
+}
+
+export class InvoiceService {
+  private supabase: any
+
+  constructor(useServerClient = false) {
+    this.supabase = useServerClient ? createServerSupabaseClient() : createClient()
+  }
+
+  async generateInvoiceNumber(): Promise<string> {
+    try {
+      const { data, error } = await (this.supabase as any)
+        .rpc('generate_invoice_number')
+
+      if (error) throw error
+      return data
+    } catch (error) {
+      console.error('Error generating invoice number:', error)
+      // Fallback invoice number generation
+      const timestamp = Date.now().toString().slice(-6)
+      return `INV-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${timestamp}`
+    }
+  }
+
+  async createInvoice(invoiceData: CreateInvoiceData): Promise<InvoiceWithRelations> {
+    try {
+      const invoiceNumber = await this.generateInvoiceNumber()
+      
+      // Calculate totals
+      const subtotal = invoiceData.items.reduce(
+        (sum, item) => sum + (item.quantity * item.unit_price), 0
+      )
+      const discountAmount = invoiceData.discount_amount || 0
+      const taxAmount = (subtotal - discountAmount) * 0.16 // 16% VAT
+      const totalAmount = subtotal - discountAmount + taxAmount
+
+      // Get due date
+      const issuedDate = new Date().toISOString().split('T')[0]
+      const dueDate = invoiceData.due_date || 
+        new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
+
+      // Create invoice record
+      const invoice = {
+        invoice_number: invoiceNumber,
+        customer_id: invoiceData.customer_id || undefined,
+        customer_name: invoiceData.customer_name,
+        customer_phone: invoiceData.customer_phone || undefined,
+        customer_email: invoiceData.customer_email || undefined,
+        customer_address: invoiceData.customer_address || undefined,
+        subtotal,
+        tax_amount: taxAmount,
+        discount_amount: discountAmount,
+        total_amount: totalAmount,
+        status: 'generated',
+        issued_date: issuedDate,
+        due_date: dueDate,
+        notes: invoiceData.notes || undefined,
+        terms_conditions: invoiceData.terms_conditions || undefined
+      }
+
+      const { data: createdInvoice, error: invoiceError } = await (this.supabase as any)
+        .from('invoices')
+        .insert(invoice)
+        .select()
+        .single()
+
+      if (invoiceError) throw invoiceError
+
+      // Create invoice items
+      const invoiceItems = invoiceData.items.map(item => ({
+        invoice_id: createdInvoice.id,
+        product_id: item.product_id || undefined,
+        product_name: item.product_name,
+        product_sku: item.product_sku || undefined,
+        description: item.description || undefined,
+        quantity: item.quantity,
+        unit_price: item.unit_price,
+        line_total: item.quantity * item.unit_price
+      }))
+
+      const { data: createdItems, error: itemsError } = await (this.supabase as any)
+        .from('invoice_items')
+        .insert(invoiceItems)
+        .select()
+
+      if (itemsError) throw itemsError
+
+      return {
+        ...createdInvoice,
+        invoice_items: createdItems
+      }
+    } catch (error) {
+      console.error('Error creating invoice:', error)
+      throw error
+    }
+  }
+
+  async createInvoiceFromSale(saleId: string): Promise<InvoiceWithRelations> {
+    try {
+      // Get sale with items and customer
+      const { data: sale, error: saleError } = await (this.supabase as any)
+        .from('sales')
+        .select(`
+          *,
+          customer:customers(name, email, phone, address),
+          sale_items(*, product:products(name, sku))
+        `)
+        .eq('id', saleId)
+        .single()
+
+      if (saleError) throw saleError
+      if (!sale) throw new Error('Sale not found')
+
+      // Convert sale to invoice data with proper type handling
+      const invoiceData: CreateInvoiceFromSaleData = {
+        sale_id: saleId,
+        customer_id: sale.customer_id || undefined,
+        customer_name: sale.customer?.name || 'Walk-in Customer',
+        customer_email: sale.customer?.email || undefined,
+        customer_phone: sale.customer?.phone || undefined,
+        customer_address: sale.customer?.address || undefined,
+        discount_amount: sale.discount_amount,
+        notes: sale.notes || undefined,
+        items: sale.sale_items.map((item: any) => ({
+          product_id: item.product_id,
+          product_name: item.product?.name || 'Unknown Product',
+          product_sku: item.product?.sku || undefined,
+          quantity: item.quantity,
+          unit_price: item.unit_price
+        }))
+      }
+
+      return await this.createInvoice(invoiceData)
+    } catch (error) {
+      console.error('Error creating invoice from sale:', error)
+      throw error
+    }
+  }
+
+  async getInvoice(invoiceId: string): Promise<InvoiceWithRelations | null> {
+    try {
+      const { data, error } = await (this.supabase as any)
+        .from('invoices')
+        .select(`
+          *,
+          customer:customers(name, email, phone, address),
+          created_by:profiles(full_name),
+          invoice_items(*, product:products(name, sku))
+        `)
+        .eq('id', invoiceId)
+        .single()
+
+      if (error) throw error
+      return data
+    } catch (error) {
+      console.error('Error fetching invoice:', error)
+      return null
+    }
+  }
+
+  async getInvoices(
+    page = 1,
+    limit = 20,
+    filters: {
+      search?: string
+      status?: string
+      customer_id?: string
+      start_date?: string
+      end_date?: string
+    } = {}
+  ): Promise<{
+    invoices: InvoiceWithRelations[]
+    total: number
+    totalPages: number
+  }> {
+    try {
+      let query = (this.supabase as any)
+        .from('invoices')
+        .select(`
+          *,
+          customer:customers(name, email, phone),
+          created_by:profiles(full_name)
+        `, { count: 'exact' })
+
+      // Apply filters
+      if (filters.search) {
+        query = query.or(`invoice_number.ilike.%${filters.search}%,customer_name.ilike.%${filters.search}%`)
+      }
+
+      if (filters.status) {
+        query = query.eq('status', filters.status)
+      }
+
+      if (filters.customer_id) {
+        query = query.eq('customer_id', filters.customer_id)
+      }
+
+      if (filters.start_date) {
+        query = query.gte('issued_date', filters.start_date)
+      }
+
+      if (filters.end_date) {
+        query = query.lte('issued_date', filters.end_date)
+      }
+
+      // Add pagination
+      const from = (page - 1) * limit
+      const to = from + limit - 1
+
+      const { data, error, count } = await query
+        .order('created_at', { ascending: false })
+        .range(from, to)
+
+      if (error) throw error
+
+      return {
+        invoices: data || [],
+        total: count || 0,
+        totalPages: Math.ceil((count || 0) / limit)
+      }
+    } catch (error) {
+      console.error('Error fetching invoices:', error)
+      return {
+        invoices: [],
+        total: 0,
+        totalPages: 0
+      }
+    }
+  }
+
+  async updateInvoice(invoiceId: string, updates: UpdateInvoiceData): Promise<InvoiceWithRelations> {
+    try {
+      const { data, error } = await (this.supabase as any)
+        .from('invoices')
+        .update(updates)
+        .eq('id', invoiceId)
+        .select(`
+          *,
+          customer:customers(name, email, phone, address),
+          invoice_items(*, product:products(name, sku))
+        `)
+        .single()
+
+      if (error) throw error
+      return data
+    } catch (error) {
+      console.error('Error updating invoice:', error)
+      throw error
+    }
+  }
+
+  async markInvoiceAsPaid(invoiceId: string, paidDate?: string): Promise<InvoiceWithRelations> {
+    const paymentDate = paidDate || new Date().toISOString().split('T')[0]
+    
+    return await this.updateInvoice(invoiceId, {
+      status: 'paid' as any,
+      paid_date: paymentDate
+    })
+  }
+
+  async deleteInvoice(invoiceId: string): Promise<void> {
+    try {
+      // Delete invoice items first (due to foreign key constraint)
+      const { error: itemsError } = await (this.supabase as any)
+        .from('invoice_items')
+        .delete()
+        .eq('invoice_id', invoiceId)
+
+      if (itemsError) throw itemsError
+
+      // Delete invoice
+      const { error: invoiceError } = await (this.supabase as any)
+        .from('invoices')
+        .delete()
+        .eq('id', invoiceId)
+
+      if (invoiceError) throw invoiceError
+    } catch (error) {
+      console.error('Error deleting invoice:', error)
+      throw error
+    }
+  }
+
+  async getBusinessSettings(): Promise<BusinessSettings | null> {
+    try {
+      const { data, error } = await (this.supabase as any)
+        .from('business_settings')
+        .select('*')
+        .single()
+
+      if (error) throw error
+      return data
+    } catch (error) {
+      console.error('Error fetching business settings:', error)
+      return null
+    }
+  }
+
+  async getInvoiceAnalytics(startDate?: string, endDate?: string): Promise<{
+    totalInvoices: number
+    totalRevenue: number
+    paidInvoices: number
+    paidRevenue: number
+    pendingInvoices: number
+    pendingRevenue: number
+    overdueInvoices: number
+    overdueRevenue: number
+  }> {
+    try {
+      let query = (this.supabase as any)
+        .from('invoices')
+        .select('status, total_amount, due_date')
+
+      if (startDate) {
+        query = query.gte('issued_date', startDate)
+      }
+
+      if (endDate) {
+        query = query.lte('issued_date', endDate)
+      }
+
+      const { data: invoices, error } = await query
+
+      if (error) throw error
+
+      const analytics = {
+        totalInvoices: 0,
+        totalRevenue: 0,
+        paidInvoices: 0,
+        paidRevenue: 0,
+        pendingInvoices: 0,
+        pendingRevenue: 0,
+        overdueInvoices: 0,
+        overdueRevenue: 0
+      }
+
+      const today = new Date().toISOString().split('T')[0]
+
+      invoices?.forEach((invoice: any) => {
+        analytics.totalInvoices++
+        analytics.totalRevenue += invoice.total_amount
+
+        switch (invoice.status) {
+          case 'paid':
+            analytics.paidInvoices++
+            analytics.paidRevenue += invoice.total_amount
+            break
+          case 'generated':
+          case 'sent':
+            if (invoice.due_date && invoice.due_date < today) {
+              analytics.overdueInvoices++
+              analytics.overdueRevenue += invoice.total_amount
+            } else {
+              analytics.pendingInvoices++
+              analytics.pendingRevenue += invoice.total_amount
+            }
+            break
+        }
+      })
+
+      return analytics
+    } catch (error) {
+      console.error('Error fetching invoice analytics:', error)
+      return {
+        totalInvoices: 0,
+        totalRevenue: 0,
+        paidInvoices: 0,
+        paidRevenue: 0,
+        pendingInvoices: 0,
+        pendingRevenue: 0,
+        overdueInvoices: 0,
+        overdueRevenue: 0
+      }
+    }
+  }
+}
+
+// Export singleton instances
+export const invoiceService = new InvoiceService()
+export const serverInvoiceService = new InvoiceService(true)
+
+// Export helper functions
+export async function createInvoiceFromSale(saleId: string): Promise<InvoiceWithRelations> {
+  return await invoiceService.createInvoiceFromSale(saleId)
+}
+
+export async function getInvoices(page = 1, limit = 20, filters = {}) {
+  return await invoiceService.getInvoices(page, limit, filters)
+}
+
+export async function getInvoice(invoiceId: string): Promise<InvoiceWithRelations | null> {
+  return await invoiceService.getInvoice(invoiceId)
+}
+
+export async function updateInvoice(invoiceId: string, updates: UpdateInvoiceData): Promise<InvoiceWithRelations> {
+  return await invoiceService.updateInvoice(invoiceId, updates)
+}
+
+export async function deleteInvoice(invoiceId: string): Promise<void> {
+  return await invoiceService.deleteInvoice(invoiceId)
+}
+
+export async function getBusinessSettings(): Promise<BusinessSettings | null> {
+  return await invoiceService.getBusinessSettings()
+}
